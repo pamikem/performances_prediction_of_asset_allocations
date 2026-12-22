@@ -7,7 +7,7 @@ import pickle
 import numpy as np
 import pandas as pd
 from sklearn.metrics import accuracy_score, r2_score
-from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.model_selection import StratifiedKFold
 from sklearn.inspection import permutation_importance
 from sklearn.preprocessing import MinMaxScaler
@@ -697,9 +697,12 @@ def run_boosting_tree(
     """Fit one HistGradientBoostingRegressor per GROUP using saved KPCA embeddings.
 
     ``INPUT_ID`` in each embedding file is matched to the ``ROW_ID`` index in
-    ``y_train.csv``. ``GROUP`` is passed as a categorical feature. ``RET_1``,
-    ``MEDIAN_DAILY_TURNOVER``, and the PCA components are numeric features;
-    ``TS``, ``ALLOCATION``, and ``INPUT_ID`` are excluded. Stratified cross
+    ``y_train.csv``. ``TS`` is converted from values such as ``DATE_0001`` to
+    an integer. ``GROUP`` and ``cluster_alloc`` are categorical features;
+    ``RET_1``, ``MEDIAN_DAILY_TURNOVER``, and the PCA components are numeric.
+    ``cluster_alloc`` is aligned from ``cluster_labels_train.csv`` using the
+    embedding ``INPUT_ID``; ``ALLOCATION`` and ``INPUT_ID`` are excluded.
+    Stratified cross
     validation reports sign accuracy overall and for each GROUP. Models from
     the fold with the best validation accuracy are saved under
     ``models/<model_name>``.
@@ -717,6 +720,13 @@ def run_boosting_tree(
     y_train = pd.read_csv(RAW_DATA_DIR / "y_train.csv", index_col="ROW_ID")
     if TARGET_COL not in y_train.columns:
         raise ValueError(f"y_train.csv must contain a {TARGET_COL!r} column.")
+    cluster_labels = pd.read_csv(
+        MODELS_DIR / "cluster_labels_train.csv",
+        index_col="ROW_ID",
+    )
+    if "cluster_alloc" not in cluster_labels.columns:
+        raise ValueError("cluster_labels_train.csv must contain a 'cluster_alloc' column.")
+    cluster_labels.index = pd.to_numeric(cluster_labels.index, errors="raise")
 
     model_dir = MODELS_DIR / model_name
     model_dir.mkdir(parents=True, exist_ok=True)
@@ -738,6 +748,14 @@ def run_boosting_tree(
 
         embedding.index = pd.to_numeric(embedding.index, errors="raise")
         aligned_target = y_train[TARGET_COL].reindex(embedding.index)
+        aligned_cluster = cluster_labels["cluster_alloc"].reindex(embedding.index)
+        missing_cluster_labels = aligned_cluster.isna()
+        if missing_cluster_labels.any():
+            missing_ids = embedding.index[missing_cluster_labels].tolist()[:5]
+            raise ValueError(
+                "cluster_labels_train.csv is missing cluster_alloc values for "
+                f"embedding INPUT_IDs such as {missing_ids}."
+            )
         valid = aligned_target.notna()
         numeric_metadata_cols = ["RET_1", TURNOVER_COL]
         for feature_col in numeric_metadata_cols:
@@ -746,12 +764,16 @@ def run_boosting_tree(
                     f"{embedding_path} must contain a {feature_col!r} column."
                 )
         feature_cols = [
+            TS_COL,
             GROUP_COL,
             *numeric_metadata_cols,
             *component_cols,
         ]
         X = embedding.loc[valid, feature_cols].copy()
-        X[GROUP_COL] = X[GROUP_COL].astype("category")
+        X[TS_COL] = _date_number_from_ts(X[TS_COL])
+        X["cluster_alloc"] = aligned_cluster.loc[valid].to_numpy()
+        for categorical_col in (GROUP_COL, "cluster_alloc"):
+            X[categorical_col] = X[categorical_col].astype("category")
         y = aligned_target.loc[valid].to_numpy(dtype=float)
         if len(y) == 0:
             raise ValueError(f"No matching targets found for {embedding_path}.")
@@ -761,7 +783,8 @@ def run_boosting_tree(
         group_parts.append(embedding.loc[valid, GROUP_COL].reset_index(drop=True))
 
     X_all = pd.concat(X_parts, ignore_index=True)
-    X_all[GROUP_COL] = X_all[GROUP_COL].astype("category")
+    for categorical_col in (GROUP_COL, "cluster_alloc"):
+        X_all[categorical_col] = X_all[categorical_col].astype("category")
     y_all = pd.concat(y_parts, ignore_index=True).to_numpy(dtype=float)
     groups = pd.concat(group_parts, ignore_index=True)
     y_binary = _sign_labels(y_all)
@@ -874,6 +897,185 @@ def run_boosting_tree(
     logging.info("Saved cross-validation scores and best fold models under %s.", model_dir)
 
 
+def run_boosting_tree_v2(
+    model_name="boosting_tree_v2_group",
+    max_iter=100,
+    max_leaf_nodes=31,
+    max_depth=None,
+    l2_regularization=0.0,
+    max_features=1.0,
+    n_splits=2,
+    random_state=42,
+    drop_na=True,
+    n_rows_per_group=None,
+):
+    """Fit per-GROUP boosting classifiers on manually selected raw-data features.
+
+    GROUP remains the per-model grouping variable. Returns and volumes are left on their
+    original scale, matching the preprocessing used by ``run_boosting_tree``.
+    """
+    raw_feature_cols = [
+        "RET_1",
+        "RET_2",
+        "RET_3",
+        "RET_4",
+        "RET_5",
+        "SIGNED_VOLUME_1",
+        "SIGNED_VOLUME_2",
+        TURNOVER_COL,
+    ]
+    engineered_feature_cols = [
+        "ret_momentum",
+        "ret_acceleration",
+        "vol_change",
+        "rolling_ret",
+        "rolling_volability",
+        "ret_vol_interact",
+        "sign_ret_vol_interact",
+    ]
+    feature_cols = [
+        "RET_1",
+        "SIGNED_VOLUME_1",
+        TURNOVER_COL,
+        *engineered_feature_cols,
+    ]
+    X_all = pd.read_csv(RAW_DATA_DIR / "X_train.csv", index_col="ROW_ID")
+    y_all = pd.read_csv(RAW_DATA_DIR / "y_train.csv", index_col="ROW_ID")
+    missing_cols = [col for col in [*raw_feature_cols, GROUP_COL] if col not in X_all.columns]
+    if missing_cols:
+        raise ValueError(f"X_train.csv is missing required columns: {missing_cols}")
+    if TARGET_COL not in y_all.columns:
+        raise ValueError(f"y_train.csv must contain a {TARGET_COL!r} column.")
+
+    aligned_y = y_all[TARGET_COL].reindex(X_all.index)
+    valid = aligned_y.notna()
+    X_all = X_all.loc[valid, [*raw_feature_cols, GROUP_COL]].copy()
+    y_all = aligned_y.loc[valid].to_frame(name=TARGET_COL)
+    if drop_na:
+        rows_not_na = X_all[[*raw_feature_cols, GROUP_COL]].notna().all(axis=1)
+        dropped_rows = len(X_all) - rows_not_na.sum()
+        X_all = X_all.loc[rows_not_na].copy()
+        y_all = y_all.loc[rows_not_na].copy()
+        logging.info("Dropped %s X_train rows with NaNs for boosting tree v2.", dropped_rows)
+
+    X_all, y_all = _sample_rows_per_group(
+        X_all,
+        y_all,
+        n_rows_per_group=n_rows_per_group,
+        random_state=random_state,
+    )
+    y_all = y_all[TARGET_COL].to_numpy(dtype=float)
+    X_all["ret_momentum"] = X_all["RET_1"] + X_all["RET_2"] + X_all["RET_3"]
+    X_all["ret_acceleration"] = X_all["RET_1"] - X_all["RET_2"]
+    X_all["vol_change"] = X_all["SIGNED_VOLUME_1"] / X_all["SIGNED_VOLUME_2"] - 1
+    rolling_returns = X_all[[f"RET_{day}" for day in range(5, 0, -1)]]
+    X_all["rolling_ret"] = rolling_returns.mean(axis=1)
+    X_all["rolling_volability"] = rolling_returns.std(axis=1)
+    X_all["ret_vol_interact"] = X_all["RET_1"] * (
+        X_all["SIGNED_VOLUME_1"] - X_all["SIGNED_VOLUME_2"]
+    )
+    X_all["sign_ret_vol_interact"] = np.sign(X_all["RET_1"]) * (
+        X_all["SIGNED_VOLUME_1"] - X_all["SIGNED_VOLUME_2"]
+    )
+    X_all = X_all[[*feature_cols, GROUP_COL]]
+    X_all[GROUP_COL] = X_all[GROUP_COL].astype("category")
+    groups = X_all[GROUP_COL].astype(object).reset_index(drop=True)
+    X_all = X_all.reset_index(drop=True)
+
+    stratification = groups.astype(str).to_numpy() + "_" + _sign_labels(y_all).astype(str)
+    splitter = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+    model_dir = MODELS_DIR / model_name
+    model_dir.mkdir(parents=True, exist_ok=True)
+    cv_scores = []
+    best_models = None
+    best_valid_score = -np.inf
+
+    for fold, (train_idx, valid_idx) in enumerate(splitter.split(X_all, stratification), start=1):
+        fold_models = {}
+        train_predictions = np.empty(len(train_idx), dtype=int)
+        valid_predictions = np.empty(len(valid_idx), dtype=int)
+        y_binary = _sign_labels(y_all)
+        train_groups = groups.iloc[train_idx].to_numpy()
+        valid_groups = groups.iloc[valid_idx].to_numpy()
+        for group in pd.unique(groups):
+            train_mask = train_groups == group
+            valid_mask = valid_groups == group
+            model = HistGradientBoostingClassifier(
+                max_iter=max_iter,
+                max_leaf_nodes=max_leaf_nodes,
+                max_depth=max_depth,
+                l2_regularization=l2_regularization,
+                max_features=max_features,
+                random_state=random_state,
+                categorical_features="from_dtype",
+            )
+            model.fit(
+                X_all.iloc[train_idx[train_mask]],
+                y_binary[train_idx[train_mask]],
+            )
+            fold_models[group] = model
+            train_predictions[train_mask] = model.predict(X_all.iloc[train_idx[train_mask]])
+            valid_predictions[valid_mask] = model.predict(X_all.iloc[valid_idx[valid_mask]])
+            importance = permutation_importance(
+                model,
+                X_all.iloc[valid_idx[valid_mask]],
+                y_binary[valid_idx[valid_mask]],
+                scoring="accuracy",
+                n_repeats=5,
+                n_jobs=2,
+                random_state=random_state,
+            )
+            ranked = sorted(
+                zip(X_all.columns, importance.importances_mean, importance.importances_std),
+                key=lambda item: item[1],
+                reverse=True,
+            )
+            logging.info(
+                "V2 fold %s GROUP %r validation permutation importance (accuracy decrease): %s",
+                fold,
+                group,
+                ", ".join(f"{name}={mean:.4f}±{std:.4f}" for name, mean, std in ranked),
+            )
+
+        train_y, valid_y = y_all[train_idx], y_all[valid_idx]
+        train_accuracy = _sign_accuracy(train_y, train_predictions)
+        valid_accuracy = _sign_accuracy(valid_y, valid_predictions)
+        row = {
+            "fold": fold,
+            "train_accuracy": train_accuracy,
+            "valid_accuracy": valid_accuracy,
+            "n_train": len(train_idx),
+            "n_valid": len(valid_idx),
+            "n_models": len(fold_models),
+        }
+        for group in pd.unique(groups):
+            train_mask, valid_mask = train_groups == group, valid_groups == group
+            row[f"train_accuracy_{group}"] = _sign_accuracy(
+                train_y[train_mask], train_predictions[train_mask]
+            )
+            row[f"valid_accuracy_{group}"] = _sign_accuracy(
+                valid_y[valid_mask], valid_predictions[valid_mask]
+            )
+        cv_scores.append(row)
+        logging.info(
+            "V2 fold %s train sign accuracy: %.3f, validation sign accuracy: %.3f",
+            fold,
+            train_accuracy,
+            valid_accuracy,
+        )
+        if valid_accuracy > best_valid_score:
+            best_valid_score, best_models = valid_accuracy, fold_models
+
+    pd.DataFrame(cv_scores).round(SCORE_DECIMALS).to_csv(
+        model_dir / "scores.csv",
+        index=False,
+        float_format="%.3f",
+    )
+    with (model_dir / "models.pkl").open("wb") as file:
+        pickle.dump(best_models, file)
+    logging.info("Saved v2 cross-validation scores and best fold models under %s.", model_dir)
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
     # run_svm(
@@ -888,10 +1090,15 @@ if __name__ == "__main__":
     #     T0=1,
     #     T1=3,
     # )
-    run_boosting_tree(
-        pca_run_dir="pca_run_2",
-        model_name="boosting_tree_group",
+    run_boosting_tree_v2(
+        model_name="boosting_tree_v2_group",
         max_iter=100,
+        max_leaf_nodes=31,
+        max_features=0.5,
+        max_depth=3,
+        l2_regularization=0.1,
         n_splits=2,
         random_state=42,
+        drop_na=True,
+        n_rows_per_group=10000,
     )

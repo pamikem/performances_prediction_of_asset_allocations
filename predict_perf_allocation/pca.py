@@ -486,12 +486,12 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
     run_kernel_pca(
         n_components=5,
-        drop_na=False,
+        drop_na=True,
         random_state=42,
-        n_rows_per_group=10000,
+        n_rows_per_group=5000,
         T0=None,
         T1=None,
-        allocation_id=1,
+        allocation_id=None,
         time_series_features="volumes",
         compute_group_barycenters=False,
     )

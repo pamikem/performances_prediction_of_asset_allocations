@@ -1,7 +1,12 @@
 import json
 import logging
+import multiprocessing
 import os
 import pickle
+import fcntl
+import re
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from time import perf_counter
 from pathlib import Path
 
@@ -42,6 +47,19 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RAW_DATA_DIR = PROJECT_ROOT / "data" / "raw"
 MODELS_DIR = PROJECT_ROOT / "models"
 CLUSTERING_RUN_PREFIX = "clustering_run_"
+
+
+@contextmanager
+def _clustering_output_lock():
+    """Lock updates to files shared by concurrent clustering processes."""
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = MODELS_DIR / ".clustering.lock"
+    with lock_path.open("a", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def _check_columns(X_train, columns):
@@ -103,8 +121,8 @@ def _save_run_config(model_dir, run_args):
     logging.info("Saved run configuration to %s.", config_path)
 
 
-def _create_clustering_run_dir():
-    """Create the next incrementally numbered clustering run directory."""
+def _allocate_clustering_run(save_run_artifacts):
+    """Reserve a unique run ID, optionally creating its artifact directory."""
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     run_ids = []
     for path in MODELS_DIR.glob(f"{CLUSTERING_RUN_PREFIX}*"):
@@ -112,20 +130,64 @@ def _create_clustering_run_dir():
         if path.is_dir() and suffix.isdigit():
             run_ids.append(int(suffix))
 
-    run_dir = MODELS_DIR / f"{CLUSTERING_RUN_PREFIX}{max(run_ids, default=0) + 1}"
+    counter_path = MODELS_DIR / "clustering_run_id.txt"
+    if counter_path.exists():
+        try:
+            run_ids.append(int(counter_path.read_text(encoding="utf-8").strip()))
+        except ValueError:
+            logger.warning("Ignoring invalid clustering run counter at %s.", counter_path)
+
+    run_id = max(run_ids, default=0) + 1
+    counter_path.write_text(str(run_id), encoding="utf-8")
+    if not save_run_artifacts:
+        return run_id, None
+
+    run_dir = MODELS_DIR / f"{CLUSTERING_RUN_PREFIX}{run_id}"
     run_dir.mkdir()
-    return run_dir
+    return run_id, run_dir
 
 
-def _save_clustering_outputs(model_dir, X_train, labels):
+def _save_clustering_outputs(
+    model_dir,
+    X_train,
+    labels,
+    allocation_id=None,
+    T0=None,
+    T1=None,
+    save_run_artifacts=True,
+):
     _check_columns(X_train, [TS_COL, ALLOCATION_COL])
 
     labels_df = X_train[[TS_COL, ALLOCATION_COL, GROUP_COL]].copy()
-    labels_df.loc[:, "cluster"] = labels
+    if allocation_id is None:
+        if T0 is not None and T0 == T1:
+            labels_df.loc[:, "cluster_ts"] = [
+                f"{T0}{group}{label}"
+                for group, label in zip(labels_df[GROUP_COL], labels, strict=True)
+            ]
+        else:
+            labels_df.loc[:, "cluster"] = labels
+    else:
+        labels_df.loc[:, "cluster_alloc"] = [
+            f"{allocation_id}{label}" for label in labels
+        ]
 
-    labels_path = model_dir / "labels.csv"
-    labels_df.to_csv(labels_path, index=True)
-    logging.info("Saved clustering labels to %s.", labels_path)
+    if save_run_artifacts:
+        labels_path = model_dir / "labels.csv"
+        labels_df.to_csv(labels_path, index=True)
+        logging.info("Saved clustering labels to %s.", labels_path)
+
+    # Keep a cumulative view across runs, keyed by the source ROW_ID. Preserve
+    # existing rows and only append rows that have not been clustered before.
+    overall_labels_path = MODELS_DIR / "cluster_labels_train.csv"
+    with _clustering_output_lock():
+        if overall_labels_path.exists():
+            previous_labels = pd.read_csv(overall_labels_path, index_col="ROW_ID")
+            new_labels = labels_df.loc[~labels_df.index.isin(previous_labels.index)]
+            labels_df = pd.concat([previous_labels, new_labels], axis=0)
+
+        labels_df.to_csv(overall_labels_path, index=True, index_label="ROW_ID")
+    logging.info("Updated cumulative training labels at %s.", overall_labels_path)
 
     # affinity_path = model_dir / "affinity_matrix.pkl"
     # with affinity_path.open("wb") as file:
@@ -142,26 +204,26 @@ def _append_clustering_metrics(group_scores, run_id):
         index=pd.Index([run_id] * len(group_scores), name="run_id"),
     )
 
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
     metrics_path = MODELS_DIR / "clustering_metrics.csv"
-    if metrics_path.exists():
-        previous_header = pd.read_csv(metrics_path, nrows=0).columns
-        index_col = "run_id" if "run_id" in previous_header else None
-        previous_metrics = pd.read_csv(metrics_path, index_col=index_col)
-        if previous_metrics.index.name != "run_id":
-            previous_metrics.index = pd.RangeIndex(
-                start=1,
-                stop=len(previous_metrics) + 1,
-                name="run_id",
-            )
-        if "GROUP" not in previous_metrics.columns:
-            previous_metrics["GROUP"] = np.nan
-        if "silhouette_score" not in previous_metrics.columns:
-            previous_metrics["silhouette_score"] = np.nan
-        previous_metrics = previous_metrics[["GROUP", "silhouette_score"]]
-        metrics = pd.concat([previous_metrics, metrics])
+    with _clustering_output_lock():
+        if metrics_path.exists():
+            previous_header = pd.read_csv(metrics_path, nrows=0).columns
+            index_col = "run_id" if "run_id" in previous_header else None
+            previous_metrics = pd.read_csv(metrics_path, index_col=index_col)
+            if previous_metrics.index.name != "run_id":
+                previous_metrics.index = pd.RangeIndex(
+                    start=1,
+                    stop=len(previous_metrics) + 1,
+                    name="run_id",
+                )
+            if "GROUP" not in previous_metrics.columns:
+                previous_metrics["GROUP"] = np.nan
+            if "silhouette_score" not in previous_metrics.columns:
+                previous_metrics["silhouette_score"] = np.nan
+            previous_metrics = previous_metrics[["GROUP", "silhouette_score"]]
+            metrics = pd.concat([previous_metrics, metrics])
 
-    metrics.to_csv(metrics_path, index=True, index_label="run_id")
+        metrics.to_csv(metrics_path, index=True, index_label="run_id")
     logging.info("Saved clustering metrics to %s.", metrics_path)
 
 
@@ -567,6 +629,7 @@ def run_clustering(
     allocation_id=None,
     plot_graph=False,
     time_series_features="both",
+    save_run_artifacts=True,
 ):
     """Cluster each ``GROUP`` independently with GAK spectral clustering.
 
@@ -593,28 +656,31 @@ def run_clustering(
 
     Labels are saved together with their ``GROUP`` values. One silhouette score
     per group is appended to ``models/clustering_metrics.csv``. Run artifacts
-    are saved under an incrementally numbered ``models/clustering_run_*`` directory.
+    are saved under an incrementally numbered ``models/clustering_run_*``
+    directory when ``save_run_artifacts`` is True.
     """
     if not isinstance(n_clusters, int) or n_clusters < 2:
         raise ValueError("n_clusters must be an integer of at least 2.")
     _time_series_feature_columns(time_series_features)
 
-    run_dir = _create_clustering_run_dir()
-    _save_run_config(
-        run_dir,
-        {
-            "n_clusters": n_clusters,
-            "drop_na": drop_na,
-            "random_state": random_state,
-            "n_rows_per_group": n_rows_per_group,
-            "T0": T0,
-            "T1": T1,
-            "allocation_id": allocation_id,
-            "plot_graph": plot_graph,
-            "time_series_features": time_series_features,
-            "cluster_per_group": True,
-        },
-    )
+    with _clustering_output_lock():
+        run_id, run_dir = _allocate_clustering_run(save_run_artifacts)
+        if save_run_artifacts:
+            _save_run_config(
+                run_dir,
+                {
+                    "n_clusters": n_clusters,
+                    "drop_na": drop_na,
+                    "random_state": random_state,
+                    "n_rows_per_group": n_rows_per_group,
+                    "T0": T0,
+                    "T1": T1,
+                    "allocation_id": allocation_id,
+                    "plot_graph": plot_graph,
+                    "time_series_features": time_series_features,
+                    "cluster_per_group": True,
+                },
+            )
 
     X_train = pd.read_csv(RAW_DATA_DIR / "X_train.csv", index_col="ROW_ID")
     y_train = pd.read_csv(RAW_DATA_DIR / "y_train.csv", index_col="ROW_ID")
@@ -635,7 +701,6 @@ def run_clustering(
         logging.info("Skipped per-group sampling because allocation_id is set.")
 
     soft_dtw_gamma = SOFT_DTW_PARAMS["soft_dtw_gamma"]
-    run_id = int(run_dir.name.removeprefix(CLUSTERING_RUN_PREFIX))
     labels_by_row = {}
     group_scores = []
     for group_number, (group, group_X_train) in enumerate(
@@ -692,7 +757,7 @@ def run_clustering(
             }
         )
 
-        if plot_graph:
+        if plot_graph and save_run_artifacts:
             group_dir = run_dir / f"group_{group_number:03d}"
             group_dir.mkdir()
             adjacency = compute_adjacency_matrix(affinity)
@@ -708,18 +773,104 @@ def run_clustering(
 
     labels = pd.Series(labels_by_row).reindex(X_train.index).to_numpy()
     _append_clustering_metrics(group_scores, run_id)
-    _save_clustering_outputs(run_dir, X_train, labels)
+    _save_clustering_outputs(
+        run_dir,
+        X_train,
+        labels,
+        allocation_id=allocation_id,
+        T0=T0,
+        T1=T1,
+        save_run_artifacts=save_run_artifacts,
+    )
+
+
+def run_clustering_allocation(
+    n_clusters,
+    drop_na=True,
+    random_state=42,
+    n_rows_per_group=2000,
+    T0=None,
+    T1=None,
+    plot_graph=False,
+    time_series_features="both",
+    max_workers=2,
+    save_run_artifacts=False,
+):
+    """Run clustering separately for every allocation using worker processes.
+
+    ``max_workers`` limits concurrent allocations. It defaults to 2 because
+    each clustering process can use substantial memory.
+    ``save_run_artifacts`` defaults to False, so parallel runs omit per-run
+    folders, configs, labels, and graph files while keeping metrics and the
+    cumulative training labels.
+    """
+    if not isinstance(max_workers, int) or max_workers < 1:
+        raise ValueError("max_workers must be a positive integer.")
+
+    X_train = pd.read_csv(RAW_DATA_DIR / "X_train.csv", usecols=[ALLOCATION_COL])
+    allocation_names = X_train[ALLOCATION_COL].dropna().astype(str).unique()
+    allocation_ids = sorted(
+        {
+            int(match.group(1))
+            for allocation_name in allocation_names
+            if (match := re.fullmatch(r"ALLOCATION_(\d+)", allocation_name))
+        }
+    )
+    if not allocation_ids:
+        raise ValueError("No valid allocations found in X_train.")
+
+    run_args = {
+        "n_clusters": n_clusters,
+        "drop_na": drop_na,
+        "random_state": random_state,
+        "n_rows_per_group": n_rows_per_group,
+        "T0": T0,
+        "T1": T1,
+        "plot_graph": plot_graph,
+        "time_series_features": time_series_features,
+        "save_run_artifacts": save_run_artifacts,
+    }
+    process_context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(
+        max_workers=max_workers,
+        mp_context=process_context,
+    ) as executor:
+        futures = {
+            executor.submit(_run_clustering_for_allocation, allocation_id, run_args): allocation_id
+            for allocation_id in allocation_ids
+        }
+        for future, allocation_id in futures.items():
+            logging.info("Waiting for clustering result for allocation %s.", allocation_id)
+            future.result()
+
+
+def _run_clustering_for_allocation(allocation_id, run_args):
+    logging.info("Running clustering for allocation %s.", allocation_id)
+    run_clustering(allocation_id=allocation_id, **run_args)
+    logging.info("Completed clustering for allocation %s.", allocation_id)
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
-    run_clustering(
-        n_clusters=3,
-        drop_na=True,
+    # run_clustering(
+    #     n_clusters=2,
+    #     drop_na=False,
+    #     random_state=42,
+    #     n_rows_per_group=2000,
+    #     T0=1,
+    #     T1=1,
+    #     allocation_id=None,
+    #     time_series_features='volumes'
+    # )
+
+    run_clustering_allocation(
+        n_clusters=2,
+        drop_na=False,
         random_state=42,
-        n_rows_per_group=2000,
+        n_rows_per_group=None,
         T0=None,
         T1=None,
-        allocation_id=None,
-        time_series_features='both'
+        time_series_features="volumes",
+        max_workers=5,
+        save_run_artifacts=False,
     )
